@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-lz4`: Pure-Rattle LZ4 Block & LZ4 Frame Format v1.6.1 Codec.
+//!
+//! Implements fast hash-table LZ4 block compression/decompression plus official
+//! LZ4 Frame Format (`0x184D2204`) with `XXH32` header & content checksums and
+//! independent uncompressed/compressed blocks.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+pub const LZ4F_MAGIC: u32 = 0x184D_2204;
+const HASH_BITS: usize = 14;
+const HASH_SIZE: usize = 1 << HASH_BITS;
+const MIN_MATCH: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lz4Error {
+    Truncated,
+    BadMagic,
+    BadHeaderChecksum,
+    BadContentChecksum,
+    InvalidOffset,
+    OutputLimitExceeded,
+    UnsupportedFrameFlag,
+}
+
+/// Official XXH32 checksum (seed 0) used by the LZ4 Frame Format specification.
+pub fn xxh32(input: &[u8], seed: u32) -> u32 {
+    const P1: u32 = 0x9E37_79B1;
+    const P2: u32 = 0x85EB_CA77;
+    const P3: u32 = 0xC2B2_AE3D;
+    const P4: u32 = 0x27D4_EB2F;
+    const P5: u32 = 0x1656_67B1;
+
+    let mut pos = 0usize;
+    let mut h32: u32;
+    if input.len() >= 16 {
+        let mut v1 = seed.wrapping_add(P1).wrapping_add(P2);
+        let mut v2 = seed.wrapping_add(P2);
+        let mut v3 = seed;
+        let mut v4 = seed.wrapping_sub(P1);
+        while pos + 16 <= input.len() {
+            let k1 = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
+            let k2 = u32::from_le_bytes([input[pos + 4], input[pos + 5], input[pos + 6], input[pos + 7]]);
+            let k3 = u32::from_le_bytes([input[pos + 8], input[pos + 9], input[pos + 10], input[pos + 11]]);
+            let k4 = u32::from_le_bytes([input[pos + 12], input[pos + 13], input[pos + 14], input[pos + 15]]);
+            v1 = v1.wrapping_add(k1.wrapping_mul(P2)).rotate_left(13).wrapping_mul(P1);
+            v2 = v2.wrapping_add(k2.wrapping_mul(P2)).rotate_left(13).wrapping_mul(P1);
+            v3 = v3.wrapping_add(k3.wrapping_mul(P2)).rotate_left(13).wrapping_mul(P1);
+            v4 = v4.wrapping_add(k4.wrapping_mul(P2)).rotate_left(13).wrapping_mul(P1);
+            pos += 16;
+        }
+        h32 = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
+    } else {
+        h32 = seed.wrapping_add(P5);
+    }
+
+    h32 = h32.wrapping_add(input.len() as u32);
+    while pos + 4 <= input.len() {
+        let k = u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
+        h32 = h32.wrapping_add(k.wrapping_mul(P3)).rotate_left(17).wrapping_mul(P4);
+        pos += 4;
+    }
+    while pos < input.len() {
+        h32 = h32
+            .wrapping_add((input[pos] as u32).wrapping_mul(P5))
+            .rotate_left(11)
+            .wrapping_mul(P1);
+        pos += 1;
+    }
+
+    h32 ^= h32 >> 15;
+    h32 = h32.wrapping_mul(P2);
+    h32 ^= h32 >> 13;
+    h32 = h32.wrapping_mul(P3);
+    h32 ^ (h32 >> 16)
+}
+
+#[inline]
+fn hash4(data: &[u8], pos: usize) -> usize {
+    let v = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+    (v.wrapping_mul(2_654_435_761) >> (32 - HASH_BITS)) as usize
+}
+
+fn push_extended_len(mut len: usize, out: &mut Vec<u8>) {
+    while len >= 255 {
+        out.push(255);
+        len -= 255;
+    }
+    out.push(len as u8);
+}
+
+/// Compresses `input` into a raw LZ4 block.
+pub fn compress_block(input: &[u8]) -> Vec<u8> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(input.len() + 16);
+    if input.len() < 12 {
+        let lit = input.len();
+        out.push((lit.min(15) as u8) << 4);
+        if lit >= 15 {
+            push_extended_len(lit - 15, &mut out);
+        }
+        out.extend_from_slice(input);
+        return out;
+    }
+
+    let mut table = vec![u32::MAX; HASH_SIZE];
+    let limit = input.len() - 5;
+    let mut anchor = 0usize;
+    let mut pos = 0usize;
+
+    while pos + MIN_MATCH <= limit {
+        let h = hash4(input, pos);
+        let cand = table[h];
+        table[h] = pos as u32;
+
+        if cand != u32::MAX {
+            let cpos = cand as usize;
+            let dist = pos - cpos;
+            if dist > 0
+                && dist <= 65_535
+                && input[cpos..cpos + 4] == input[pos..pos + 4]
+            {
+                let mut mlen = 4usize;
+                while pos + mlen < limit && input[cpos + mlen] == input[pos + mlen] {
+                    mlen += 1;
+                }
+                let lit_len = pos - anchor;
+                let m_extra = mlen - MIN_MATCH;
+                let token = ((lit_len.min(15) as u8) << 4) | (m_extra.min(15) as u8);
+                out.push(token);
+                if lit_len >= 15 {
+                    push_extended_len(lit_len - 15, &mut out);
+                }
+                out.extend_from_slice(&input[anchor..pos]);
+                out.extend_from_slice(&(dist as u16).to_le_bytes());
+                if m_extra >= 15 {
+                    push_extended_len(m_extra - 15, &mut out);
+                }
+                pos += mlen;
+                anchor = pos;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+
+    let rem = input.len() - anchor;
+    out.push((rem.min(15) as u8) << 4);
+    if rem >= 15 {
+        push_extended_len(rem - 15, &mut out);
+    }
+    out.extend_from_slice(&input[anchor..]);
+    out
+}
+
+/// Decompresses a raw LZ4 block with a strict maximum output byte cap (anti-zip-bomb).
+pub fn decompress_block(src: &[u8], max_output: usize) -> Result<Vec<u8>, Lz4Error> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < src.len() {
+        let token = src[pos];
+        pos += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                if pos >= src.len() {
+                    return Err(Lz4Error::Truncated);
+                }
+                let b = src[pos] as usize;
+                pos += 1;
+                lit_len += b;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if pos + lit_len > src.len() {
+            return Err(Lz4Error::Truncated);
+        }
+        if out.len() + lit_len > max_output {
+            return Err(Lz4Error::OutputLimitExceeded);
+        }
+        out.extend_from_slice(&src[pos..pos + lit_len]);
+        pos += lit_len;
+        if pos == src.len() {
+            break;
+        }
+        if pos + 2 > src.len() {
+            return Err(Lz4Error::Truncated);
+        }
+        let offset = u16::from_le_bytes([src[pos], src[pos + 1]]) as usize;
+        pos += 2;
+        if offset == 0 || offset > out.len() {
+            return Err(Lz4Error::InvalidOffset);
+        }
+        let mut mlen = ((token & 0x0F) as usize) + MIN_MATCH;
+        if (token & 0x0F) == 15 {
+            loop {
+                if pos >= src.len() {
+                    return Err(Lz4Error::Truncated);
+                }
+                let b = src[pos] as usize;
+                pos += 1;
+                mlen += b;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if out.len() + mlen > max_output {
+            return Err(Lz4Error::OutputLimitExceeded);
+        }
+        for _ in 0..mlen {
+            let b = out[out.len() - offset];
+            out.push(b);
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes `input` in standard LZ4 Frame Format v1.6.1 (independent 64 KiB blocks + content checksum).
+pub fn compress_frame(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() + 32);
+    out.extend_from_slice(&LZ4F_MAGIC.to_le_bytes());
+    // FLG: version=01 (0x40), B.Indep=1 (0x20), C.Checksum=1 (0x04) => 0x64
+    // BD: Block MaxSize = 64KB (4 << 4 = 0x40)
+    let flg_bd = [0x64u8, 0x40u8];
+    out.extend_from_slice(&flg_bd);
+    let hc = ((xxh32(&flg_bd, 0) >> 8) & 0xFF) as u8;
+    out.push(hc);
+
+    let chunk_size = 65_536usize;
+    let mut off = 0usize;
+    while off < input.len() {
+        let end = (off + chunk_size).min(input.len());
+        let chunk = &input[off..end];
+        let comp = compress_block(chunk);
+        if comp.len() < chunk.len() {
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&comp);
+        } else {
+            let raw_hdr = (chunk.len() as u32) | 0x8000_0000;
+            out.extend_from_slice(&raw_hdr.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        off = end;
+    }
+
+    // EndMark
+    out.extend_from_slice(&0u32.to_le_bytes());
+    // Content checksum (XXH32 of uncompressed content)
+    let csum = xxh32(input, 0);
+    out.extend_from_slice(&csum.to_le_bytes());
+    out
+}
+
+/// Decodes and verifies an LZ4 Frame Format v1.6.1 stream.
+pub fn decompress_frame(frame: &[u8], max_output: usize) -> Result<Vec<u8>, Lz4Error> {
+    if frame.len() < 11 {
+        return Err(Lz4Error::Truncated);
+    }
+    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    if magic != LZ4F_MAGIC {
+        return Err(Lz4Error::BadMagic);
+    }
+    let flg = frame[4];
+    if (flg >> 6) != 1 {
+        return Err(Lz4Error::UnsupportedFrameFlag);
+    }
+    let has_block_csum = (flg & 0x10) != 0;
+    let has_content_size = (flg & 0x08) != 0;
+    let has_content_csum = (flg & 0x04) != 0;
+    let has_dict_id = (flg & 0x01) != 0;
+
+    let mut pos = 6usize;
+    if has_content_size {
+        pos += 8;
+    }
+    if has_dict_id {
+        pos += 4;
+    }
+    if pos >= frame.len() {
+        return Err(Lz4Error::Truncated);
+    }
+    let expected_hc = ((xxh32(&frame[4..pos], 0) >> 8) & 0xFF) as u8;
+    if frame[pos] != expected_hc {
+        return Err(Lz4Error::BadHeaderChecksum);
+    }
+    pos += 1;
+
+    let mut out = Vec::new();
+    loop {
+        if pos + 4 > frame.len() {
+            return Err(Lz4Error::Truncated);
+        }
+        let bsize = u32::from_le_bytes([frame[pos], frame[pos + 1], frame[pos + 2], frame[pos + 3]]);
+        pos += 4;
+        if bsize == 0 {
+            break;
+        }
+        let uncompressed = (bsize & 0x8000_0000) != 0;
+        let len = (bsize & 0x7FFF_FFFF) as usize;
+        if pos + len > frame.len() {
+            return Err(Lz4Error::Truncated);
+        }
+        let blk = &frame[pos..pos + len];
+        pos += len;
+        if has_block_csum {
+            if pos + 4 > frame.len() {
+                return Err(Lz4Error::Truncated);
+            }
+            pos += 4;
+        }
+        if uncompressed {
+            if out.len() + blk.len() > max_output {
+                return Err(Lz4Error::OutputLimitExceeded);
+            }
+            out.extend_from_slice(blk);
+        } else {
+            let dec = decompress_block(blk, max_output.saturating_sub(out.len()))?;
+            out.extend_from_slice(&dec);
+        }
+    }
+
+    if has_content_csum {
+        if pos + 4 > frame.len() {
+            return Err(Lz4Error::Truncated);
+        }
+        let got = u32::from_le_bytes([frame[pos], frame[pos + 1], frame[pos + 2], frame[pos + 3]]);
+        if xxh32(&out, 0) != got {
+            return Err(Lz4Error::BadContentChecksum);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lz4_block_frame_xxh32_compression_and_corruption_detection() {
+        // Official XXH32("", 0) == 0x02CC5D05
+        assert_eq!(xxh32(b"", 0), 0x02CC_5D05);
+
+        let mut payload = Vec::new();
+        for i in 0u32..200 {
+            payload.extend_from_slice(format!("orderbook-level-{:03}:price=10000:qty=500\n", i % 10).as_bytes());
+        }
+        let frame = compress_frame(&payload);
+        assert!(frame.len() < payload.len() / 4, "expected strong LZ4 compression ratio");
+        let restored = decompress_frame(&frame, payload.len() + 64).unwrap();
+        assert_eq!(restored, payload);
+
+        let mut bad = frame;
+        let last = bad.len() - 1;
+        bad[last] ^= 0xFF;
+        assert_eq!(decompress_frame(&bad, payload.len() + 64), Err(Lz4Error::BadContentChecksum));
+    }
+}

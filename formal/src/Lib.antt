@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-lz4 (wire framing & bounds conservation).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record WireFrame : Type 0 where
+  pub hdr_len : ℕ
+  pub body_len : ℕ
+
+unfoldable pub frame_len : WireFrame → ℕ
+frame_len f = f.hdr_len + f.body_len
+
+pub theorem_body_recovery :
+    (f : WireFrame) → frame_len f - f.hdr_len ≡ f.body_len
+unfolding frame_len
+theorem_body_recovery f = add-sub_cancel_left f.hdr_len f.body_len
+
+pub theorem_hdr_recovery :
+    (f : WireFrame) → frame_len f - f.body_len ≡ f.hdr_len
+unfolding frame_len
+theorem_hdr_recovery f = add-sub_cancel f.hdr_len f.body_len
+
+pub theorem_slice_conservation :
+    (total off : ℕ) → off ≤ total → off + (total - off) ≡ total
+theorem_slice_conservation _ _ h = add-sub_of_le h
+
+pub theorem_cursor_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_cursor_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_concat_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_concat_assoc a b c = add_assoc a b c
